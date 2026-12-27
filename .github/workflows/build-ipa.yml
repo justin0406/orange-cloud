@@ -5,13 +5,18 @@ on:
     branches: [ci-ipa]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: macos-26-intel
     timeout-minutes: 120
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Select latest Xcode
         run: |
@@ -26,6 +31,7 @@ jobs:
           echo "DEVELOPER_DIR=$XC" >> "$GITHUB_ENV"
 
       - name: Build (unsigned, OPENSOURCE_UNLOCKED)
+        id: build
         run: |
           cd "apps/ios/Orange Cloud"
           xcodebuild -version
@@ -55,17 +61,21 @@ jobs:
           # Attempt 1: default Release (wholemodule). If Swift type-checker
           # times out (slow Intel runners hit this on big SwiftUI bodies),
           # degrade the compilation mode instead of patching upstream source.
-          if build; then exit 0; fi
+          if build; then echo "variant=wholemodule" >> "$GITHUB_OUTPUT"; exit 0; fi
           grep -q "unable to type-check" "$GITHUB_WORKSPACE/build.log" || {
             echo "non-type-check failure, aborting"; tail -40 "$GITHUB_WORKSPACE/build.log"; exit 1; }
 
           echo "::warning::wholemodule type-check timeout, retrying singlefile"
           rm -rf "$GITHUB_WORKSPACE/build"
-          if build SWIFT_COMPILATION_MODE=singlefile; then exit 0; fi
+          if build SWIFT_COMPILATION_MODE=singlefile; then echo "variant=singlefile" >> "$GITHUB_OUTPUT"; exit 0; fi
 
-          echo "::warning::still failing, retrying singlefile + Onone"
+          echo "::warning::still failing, retrying singlefile + Onone (未优化构建 / unoptimized build)"
           rm -rf "$GITHUB_WORKSPACE/build"
-          if build SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL="-Onone"; then exit 0; fi
+          if build SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL="-Onone"; then
+            echo "variant=singlefile-onone" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Unoptimized build (未优化构建)::Fell back to singlefile + -Onone; the IPA is not an optimized Release build."
+            exit 0
+          fi
 
           echo "all attempts failed"; tail -40 "$GITHUB_WORKSPACE/build.log"; exit 1
 
@@ -74,7 +84,10 @@ jobs:
           APP="$GITHUB_WORKSPACE/build/Build/Products/Release-iphoneos/Orange Cloud.app"
           test -d "$APP" || { echo "app not found"; exit 1; }
 
-          SUFFIX=x64
+          # generic/platform=iOS builds an arm64 device binary even on the x64
+          # runner; name the artifact after the product architecture, not the
+          # runner that produced it.
+          SUFFIX=arm64
 
           mkdir -p Payload
           cp -R "$APP" Payload/
@@ -82,18 +95,40 @@ jobs:
           VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "Payload/Orange Cloud.app/Info.plist")
           echo "App version: $VERSION"
 
-          zip -qr "orange-cloud-${VERSION}-${SUFFIX}-full.ipa" Payload
+          # ditto keeps the framework symlinks inside the .app bundle intact;
+          # zip follows them and flattens Versions/ into duplicate files.
+          ditto -c -k --sequesterRsrc --keepParent Payload "orange-cloud-${VERSION}-${SUFFIX}-full.ipa"
 
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP" Payload/
           find "Payload/Orange Cloud.app" -maxdepth 1 -type d -name "Watch" -exec rm -rf {} +
-          zip -qr "orange-cloud-${VERSION}-${SUFFIX}-slim.ipa" Payload
+          ditto -c -k --sequesterRsrc --keepParent Payload "orange-cloud-${VERSION}-${SUFFIX}-slim.ipa"
 
           ls -lh *.ipa
 
+      - name: Checksum and summarize the IPAs
+        env:
+          BUILD_VARIANT: ${{ steps.build.outputs.variant }}
+        run: |
+          set -euo pipefail
+          {
+            echo '### Unsigned Orange Cloud IPA'
+            echo
+            if [ "$BUILD_VARIANT" = "singlefile-onone" ]; then
+              echo "> **未优化构建（unoptimized build）**: Swift \`-Onone\` 回退被触发，产物性能与体积不代表正常 Release 构建。"
+            fi
+            for ipa in orange-cloud-*-full.ipa orange-cloud-*-slim.ipa; do
+              sha="$(shasum -a 256 "$ipa" | awk '{print $1}')"
+              echo "- \`${ipa}\` SHA-256: \`${sha}\`"
+            done
+            echo
+            echo "- Build variant: \`${BUILD_VARIANT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 orange-cloud-*.ipa
+
       - name: Upload IPAs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: orange-cloud-ipa
           path: |
