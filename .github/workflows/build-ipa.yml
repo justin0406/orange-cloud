@@ -8,9 +8,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: Build unsigned IPA
     runs-on: macos-26-intel
+    permissions:
+      contents: read
     timeout-minutes: 120
 
     steps:
